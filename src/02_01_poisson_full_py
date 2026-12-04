@@ -36,6 +36,15 @@ TRAIN_FILE = DATA_DIR / "train.csv"
 VALIDATION_FILE = DATA_DIR / "validation.csv"
 TEST_FILE = DATA_DIR / "test.csv"
 
+# Columns in the processed data that must NOT be used as predictors:
+#
+#   ClaimNb          - the target
+#   Exposure         - used as an offset, not a feature
+#   IDpol            - a row identifier, not a rating factor
+#   TotalClaimAmount - only non-zero when a claim occurred, so
+#                      using it would leak the target into the model
+NON_FEATURE_COLUMNS = ["IDpol", "ClaimNb", "Exposure", "TotalClaimAmount"]
+
 
 # ---------------------------------------------------------------------------
 # Poisson model
@@ -214,7 +223,7 @@ def evaluate_model(model, data, name):
     exposure = data["Exposure"].to_numpy(dtype=float)
 
     X = data.drop(
-        columns=["ClaimNb", "Exposure"]
+        columns=NON_FEATURE_COLUMNS
     ).to_numpy(dtype=float)
 
     prediction = model.predict(X, exposure)
@@ -250,7 +259,7 @@ def main():
     exposure = "Exposure"
 
     X_train = train.drop(
-        columns=[target, exposure]
+        columns=NON_FEATURE_COLUMNS
     ).to_numpy(dtype=float)
 
     y_train = train[target].to_numpy(dtype=float)
@@ -309,7 +318,7 @@ def main():
     ] + [
         column
         for column in train.columns
-        if column not in [target, exposure]
+        if column not in NON_FEATURE_COLUMNS
     ]
 
     coefficients = pd.DataFrame(
