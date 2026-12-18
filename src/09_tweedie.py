@@ -62,6 +62,18 @@ POWER = 1.5
 LEARNING_RATE = 0.01
 EPOCHS = 1000
 
+# Large loss cap.
+#
+# Policy-level claim amounts are extremely heavy-tailed (median
+# around $1,200, maximum over $4 million). The Tweedie gradient is
+# linear in the claim amount, so a handful of very large losses can
+# dominate the fit. As in 08_gamma.py, we cap each policy's total
+# claim amount at a high percentile of the positive training losses
+# and spread the excess back with a flat loading factor.
+#
+# The cap is calculated on the training set only.
+CAP_QUANTILE = 0.99
+
 # Prevent extremely large or small predictions.
 ETA_MIN = -20
 ETA_MAX = 20
@@ -102,14 +114,31 @@ def prepare_features(train, validation):
     This is important because Tweedie can model zero losses.
     """
 
-    # Calculate pure premium.
+    # Cap large losses using the training data only.
+    loss_train = train[TARGET].to_numpy(dtype=float)
+    loss_validation = validation[TARGET].to_numpy(dtype=float)
+
+    loss_cap = np.quantile(
+        loss_train[loss_train > 0],
+        CAP_QUANTILE,
+    )
+
+    capped_loss_train = np.minimum(loss_train, loss_cap)
+    capped_loss_validation = np.minimum(loss_validation, loss_cap)
+
+    # Multiply capped predictions by this to get uncapped losses.
+    large_loss_loading = (
+        loss_train.sum() / capped_loss_train.sum()
+    )
+
+    # Calculate pure premium on the capped losses.
     y_train = (
-        train[TARGET].to_numpy(dtype=float)
+        capped_loss_train
         / train[EXPOSURE].to_numpy(dtype=float)
     )
 
     y_validation = (
-        validation[TARGET].to_numpy(dtype=float)
+        capped_loss_validation
         / validation[EXPOSURE].to_numpy(dtype=float)
     )
 
@@ -119,7 +148,11 @@ def prepare_features(train, validation):
     exposure_validation = validation[EXPOSURE].to_numpy(dtype=float)
 
     # Independent variables.
+    #
+    # IDpol is a row identifier (values in the millions), not a
+    # rating factor. Leaving it in makes the gradient explode.
     excluded_columns = [
+        "IDpol",
         TARGET,
         EXPOSURE,
         "ClaimNb",
@@ -154,6 +187,8 @@ def prepare_features(train, validation):
         exposure_train,
         exposure_validation,
         feature_columns,
+        loss_cap,
+        large_loss_loading,
     )
 
 
@@ -417,7 +452,7 @@ def fit_tweedie(X, y, exposure, power):
 # Intercept-only baseline
 # ---------------------------------------------------------------------------
 
-def calculate_baseline(y, exposure, power):
+def calculate_baseline(y_train, exposure_train, y, exposure, power):
 
     """
     Calculate the intercept-only Tweedie model.
@@ -427,11 +462,14 @@ def calculate_baseline(y, exposure, power):
     The baseline provides a reference point for determining
     whether our independent variables actually improve
     predictive performance.
+
+    The constant prediction is estimated on the training data and
+    scored on the validation data, exactly like the full model.
     """
 
     weighted_mean = np.average(
-        y,
-        weights=exposure,
+        y_train,
+        weights=exposure_train,
     )
 
     mu = np.full(
@@ -470,6 +508,8 @@ def main():
         exposure_train,
         exposure_validation,
         feature_columns,
+        loss_cap,
+        large_loss_loading,
     ) = prepare_features(
         train,
         validation,
@@ -487,17 +527,22 @@ def main():
         f"{np.sum(y_train == 0):,}"
     )
 
+    print(f"Large loss cap ({CAP_QUANTILE:.0%} quantile): {loss_cap:,.2f}")
+    print(f"Large loss loading factor:    {large_loss_loading:.4f}")
+
     # -----------------------------------------------------------
     # Baseline
     # -----------------------------------------------------------
 
     baseline_mean, baseline_deviance = calculate_baseline(
+        y_train,
+        exposure_train,
         y_validation,
         exposure_validation,
         POWER,
     )
 
-    print("\nIntercept-Only Baseline")
+    print("\nIntercept-Only Baseline (capped losses)")
     print("----------------------------------------")
 
     print(f"Average Pure Premium: {baseline_mean:.6f}")
@@ -543,6 +588,12 @@ def main():
 
     print(f"Improvement:         {improvement:.2f}%")
 
+    # Balance check: predicted vs observed capped losses.
+    predicted_loss = np.sum(validation_predictions * exposure_validation)
+    observed_loss = np.sum(y_validation * exposure_validation)
+
+    print(f"Predicted / Observed: {predicted_loss / observed_loss:.4f}")
+
     # -----------------------------------------------------------
     # Coefficients
     # -----------------------------------------------------------
@@ -554,6 +605,7 @@ def main():
     coefficients = pd.DataFrame({
         "Variable": coefficient_names,
         "Coefficient": beta,
+        "Relativity": np.exp(beta),
     })
 
     print("\nModel Coefficients")
